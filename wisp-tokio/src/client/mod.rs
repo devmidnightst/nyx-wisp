@@ -25,6 +25,7 @@ mod stream;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use rand::Rng;
@@ -34,6 +35,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::WebSocketStream;
+use tokio_util::sync::CancellationToken;
 
 use wisp_core::{CloseReason, Frame, Packet, StreamType, WispVersion};
 
@@ -48,10 +50,19 @@ use driver::{FlowState, StreamSlot};
 const OUTBOUND_CAPACITY: usize = 256;
 
 /// Username/password credentials for the password auth extension.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PasswordCredentials {
     pub username: String,
     pub password: String,
+}
+
+// leaves the password out so it can't end up in logs
+impl std::fmt::Debug for PasswordCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasswordCredentials")
+            .field("username", &self.username)
+            .finish_non_exhaustive()
+    }
 }
 
 /// An ed25519 key for the key auth extension.
@@ -73,6 +84,8 @@ pub struct ClientConfig {
     /// [`ClientMux::open`] waits until the server has actually connected the TCP socket, and fails
     /// with the server's close reason if it could not.
     pub stream_confirmation: bool,
+    /// How long the server may take to complete the wisp handshake.
+    pub handshake_timeout: Duration,
 }
 
 impl Default for ClientConfig {
@@ -82,6 +95,7 @@ impl Default for ClientConfig {
             key: None,
             udp: true,
             stream_confirmation: true,
+            handshake_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -116,7 +130,13 @@ pub fn request(url: &str) -> Result<Request> {
 
 pub(crate) struct Shared {
     pub(crate) streams: Mutex<HashMap<u32, StreamSlot>>,
+    /// Set once the connection is over. Only changed with `streams` locked, so that no stream can
+    /// be added after the driver has cleaned up.
     pub(crate) closed: AtomicBool,
+    /// Cancelled when [`ClientMux::close`] is called.
+    pub(crate) closing: CancellationToken,
+    /// Cancelled once the driver is done with the websocket.
+    pub(crate) finished: CancellationToken,
     next_token: AtomicU64,
 }
 
@@ -152,10 +172,14 @@ impl ClientMux {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let info = handshake::perform(&mut ws, &config).await?;
+        let info = tokio::time::timeout(config.handshake_timeout, handshake::perform(&mut ws, &config))
+            .await
+            .map_err(|_| Error::HandshakeTimeout)??;
         let shared = Arc::new(Shared {
             streams: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
+            closing: CancellationToken::new(),
+            finished: CancellationToken::new(),
             next_token: AtomicU64::new(0),
         });
         let (out_tx, out_rx) = mpsc::channel(OUTBOUND_CAPACITY);
@@ -220,6 +244,11 @@ impl ClientMux {
         let token = self.shared.next_token.fetch_add(1, Ordering::Relaxed);
         let stream_id = {
             let mut streams = self.shared.streams.lock().unwrap();
+            // checked again under the lock: a stream added after the driver cleaned up would
+            // never hear about anything, and wait for its confirmation forever
+            if self.is_closed() {
+                return Err(Error::MuxClosed);
+            }
             let stream_id = loop {
                 let candidate: u32 = rand::thread_rng().gen();
                 if candidate != 0 && !streams.contains_key(&candidate) {
@@ -237,20 +266,7 @@ impl ClientMux {
             );
             stream_id
         };
-
-        let connect = Frame::new(
-            stream_id,
-            Packet::Connect {
-                stream_type,
-                destination_port: port,
-                destination_hostname: host.into(),
-            },
-        );
-        if self.out_tx.send(Outgoing::Message(frame_message(&connect))).await.is_err() {
-            self.shared.remove_stream(stream_id, token);
-            return Err(Error::MuxClosed);
-        }
-
+        // from here on the stream cleans up after itself, also when this future is dropped
         let stream = WispStream::new(
             stream_id,
             token,
@@ -261,6 +277,18 @@ impl ClientMux {
             self.ctrl_tx.clone(),
             self.shared.clone(),
         );
+
+        let connect = Frame::new(
+            stream_id,
+            Packet::Connect {
+                stream_type,
+                destination_port: port,
+                destination_hostname: host.into(),
+            },
+        );
+        if self.out_tx.send(Outgoing::Message(frame_message(&connect))).await.is_err() {
+            return Err(Error::MuxClosed);
+        }
 
         if let Some(confirm_rx) = confirm_rx {
             match confirm_rx.await {
@@ -273,9 +301,19 @@ impl ClientMux {
         Ok(stream)
     }
 
-    /// Closes the websocket. Open streams see the connection end on their next read or write.
+    /// Closes the websocket after sending everything written so far. Open streams see the
+    /// connection end on their next read or write.
+    ///
+    /// The closing happens in the background. Wait for [`closed`](ClientMux::closed) before
+    /// exiting the process, or data that was just written may never be sent.
     pub fn close(&self) {
         let _ = self.ctrl_tx.send(Outgoing::Shutdown);
+        self.shared.closing.cancel();
+    }
+
+    /// Waits until the connection is over, whichever side ended it.
+    pub async fn closed(&self) {
+        self.shared.finished.cancelled().await;
     }
 }
 

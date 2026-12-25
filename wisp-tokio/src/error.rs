@@ -12,6 +12,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("connection closed before the handshake completed")]
     ConnectionClosed,
+    #[error("the peer took too long to complete the handshake")]
+    HandshakeTimeout,
     #[error("unexpected packet received during handshake")]
     UnexpectedHandshakePacket,
     #[error("authentication failed")]

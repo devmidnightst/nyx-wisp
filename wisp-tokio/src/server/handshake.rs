@@ -66,6 +66,7 @@ fn server_extensions(config: &ServerConfig, challenge: Option<&[u8]>) -> Vec<Ext
     extensions
 }
 
+/// Runs the server side of the v2 handshake. The caller puts a time limit on it.
 pub(crate) async fn perform<S>(ws: &mut WebSocketStream<S>, config: &ServerConfig) -> Result<Negotiated>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -88,10 +89,7 @@ where
     )
     .await?;
 
-    let client_info = tokio::time::timeout(config.handshake_timeout, recv_frame(ws))
-        .await
-        .map_err(|_| Error::ConnectionClosed)??
-        .ok_or(Error::ConnectionClosed)?;
+    let client_info = recv_frame(ws).await?.ok_or(Error::ConnectionClosed)?;
     let client_extensions = match client_info.packet {
         Packet::Info { extensions, .. } if client_info.stream_id == 0 => extensions,
         _ => {

@@ -68,10 +68,15 @@ Behind a reverse proxy that terminates TLS (caddy, nginx), run it without the TL
 | `--no-udp` | | refuse UDP streams |
 | `--no-stream-confirmation` | | stop offering the stream open confirmation extension |
 | `--connect-timeout <secs>` | `10` | upstream TCP connect timeout |
-| `--handshake-timeout <secs>` | `10` | how long a client may take to send its INFO |
+| `--handshake-timeout <secs>` | `10` | how long a client may take for each of the TLS, websocket and wisp handshakes |
+| `--allow-private` | | let streams reach loopback, private and other non-public addresses |
+| `--max-streams <n>` | `1024` | streams one connection may have open |
+| `--max-buffered <MiB>` | `256` | data one connection may have queued for slow upstreams |
 | `--tls-cert <pem>`, `--tls-key <pem>` | | serve `wss://` |
 
 When both auth methods are enabled, either one is enough.
+
+Streams to loopback, private (RFC 1918), link-local and other non-public addresses are closed with 0x48 (blocked), based on the addresses a hostname resolves to. Otherwise anyone who can use the server could reach services on its machine and network, including cloud metadata endpoints. Pass `--allow-private` if that is what you want, for example to proxy to a local service.
 
 ### client flags
 
@@ -106,10 +111,14 @@ let (socket, _) = listener.accept().await?;
 tokio::spawn(server::accept(socket, config));
 ```
 
+The same limits as in `nyx-server` apply by default. Set `allow_private_destinations` in `ServerConfig` to reach local addresses.
+
+`ClientMux::close` finishes in the background. Wait for `ClientMux::closed` before exiting the process so that everything written is sent.
+
 ## protocol coverage
 
 - v2 handshake (INFO/CONTINUE negotiation), with v1 served to clients that don't send `Sec-WebSocket-Protocol`
-- CONTINUE based flow control, with real backpressure on both the server and the client
+- CONTINUE based flow control, with real backpressure on uploads in both the server and the client. Wisp has no flow control for downloads, so the client buffers whatever a stream's reader has not read yet
 - extensions: UDP (0x01), password auth (0x02), ed25519 key auth (0x03), MOTD (0x04) and stream open confirmation (0x05)
 - every close reason in the spec, mapped from the real socket errors
 

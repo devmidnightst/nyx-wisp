@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -6,6 +7,7 @@ use std::task::{ready, Context, Poll};
 use bytes::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::sync::PollSender;
 
 use wisp_core::{CloseReason, Frame, Packet, StreamType};
@@ -31,6 +33,9 @@ pub struct WispStream {
     events: mpsc::UnboundedReceiver<StreamEvent>,
     /// Unread part of the last DATA payload.
     read_buf: Bytes,
+    /// Payloads taken off `events` early, while looking for a close reason. Read before anything
+    /// else in there.
+    pending: VecDeque<Bytes>,
     read_state: ReadState,
     flow: Arc<FlowState>,
     sender: PollSender<Outgoing>,
@@ -45,6 +50,8 @@ enum ReadState {
     /// The server closed the stream.
     Closed(CloseReason),
     ConnectionLost,
+    /// Closed from this side, and everything the server had sent before that has been read.
+    LocallyClosed,
 }
 
 impl WispStream {
@@ -65,6 +72,7 @@ impl WispStream {
             stream_type,
             events,
             read_buf: Bytes::new(),
+            pending: VecDeque::new(),
             read_state: ReadState::Open,
             flow,
             sender: PollSender::new(out_tx),
@@ -102,32 +110,38 @@ impl WispStream {
     }
 
     /// The next DATA payload from the server, bypassing the `AsyncRead` buffer. `Ok(None)` once
-    /// the server closed the stream voluntarily.
+    /// the server closed the stream voluntarily, or it was closed from this side.
     pub async fn recv_packet(&mut self) -> Result<Option<Vec<u8>>> {
         if !self.read_buf.is_empty() {
             return Ok(Some(std::mem::take(&mut self.read_buf).into()));
         }
+        if let Some(payload) = std::future::poll_fn(|cx| self.poll_payload(cx)).await {
+            return Ok(Some(payload.into()));
+        }
         match self.read_state {
-            ReadState::Open => {}
-            ReadState::Closed(CloseReason::Voluntary) => return Ok(None),
-            ReadState::Closed(reason) => return Err(Error::StreamClosed(reason)),
-            ReadState::ConnectionLost => return Err(Error::MuxClosed),
+            ReadState::Closed(CloseReason::Voluntary) | ReadState::LocallyClosed => Ok(None),
+            ReadState::Closed(reason) => Err(Error::StreamClosed(reason)),
+            ReadState::ConnectionLost | ReadState::Open => Err(Error::MuxClosed),
         }
-        match self.events.recv().await {
-            Some(StreamEvent::Data(payload)) => Ok(Some(payload.into())),
-            Some(StreamEvent::Closed(reason)) => {
-                self.read_state = ReadState::Closed(reason);
-                if reason == CloseReason::Voluntary {
-                    Ok(None)
-                } else {
-                    Err(Error::StreamClosed(reason))
-                }
-            }
-            Some(StreamEvent::ConnectionLost) | None => {
-                self.read_state = ReadState::ConnectionLost;
-                Err(Error::MuxClosed)
-            }
+    }
+
+    /// The next DATA payload, or `None` once there are no more, with `read_state` saying why.
+    fn poll_payload(&mut self, cx: &mut Context<'_>) -> Poll<Option<Bytes>> {
+        if let Some(payload) = self.pending.pop_front() {
+            return Poll::Ready(Some(payload));
         }
+        if self.read_state != ReadState::Open {
+            return Poll::Ready(None);
+        }
+        self.read_state = match ready!(self.events.poll_recv(cx)) {
+            Some(StreamEvent::Data(payload)) => return Poll::Ready(Some(payload)),
+            Some(StreamEvent::Closed(reason)) => ReadState::Closed(reason),
+            Some(StreamEvent::ConnectionLost) => ReadState::ConnectionLost,
+            // closing the stream drops the sending half of `events`
+            None if self.locally_closed => ReadState::LocallyClosed,
+            None => ReadState::ConnectionLost,
+        };
+        Poll::Ready(None)
     }
 
     /// Closes the stream with `reason`. Later writes fail; reads still return anything the server
@@ -141,7 +155,7 @@ impl WispStream {
         match self.read_state {
             ReadState::Closed(reason) => close_reason_error(reason),
             ReadState::ConnectionLost => io::Error::new(io::ErrorKind::ConnectionAborted, Error::MuxClosed),
-            ReadState::Open => io::Error::new(io::ErrorKind::BrokenPipe, "wisp stream is closed"),
+            ReadState::Open | ReadState::LocallyClosed => io::Error::new(io::ErrorKind::BrokenPipe, "wisp stream is closed"),
         }
     }
 
@@ -177,13 +191,7 @@ impl WispStream {
     fn drain_close_event(&mut self) {
         while self.read_state == ReadState::Open {
             match self.events.try_recv() {
-                Ok(StreamEvent::Data(payload)) => {
-                    self.read_buf = if self.read_buf.is_empty() {
-                        payload
-                    } else {
-                        [&self.read_buf[..], &payload[..]].concat().into()
-                    };
-                }
+                Ok(StreamEvent::Data(payload)) => self.pending.push_back(payload),
                 Ok(StreamEvent::Closed(reason)) => self.read_state = ReadState::Closed(reason),
                 Ok(StreamEvent::ConnectionLost) => self.read_state = ReadState::ConnectionLost,
                 Err(_) => break,
@@ -195,14 +203,17 @@ impl WispStream {
         if self.locally_closed {
             return Poll::Ready(Ok(()));
         }
+        // wait for queue space before removing the stream. the other way around, the next poll
+        // would find it gone, take that for a close by the server and never send CLOSE
+        let reserved = ready!(self.sender.poll_reserve(cx)).is_ok();
         // nothing to tell the server if it already closed the stream
-        if !self.shared.remove_stream(self.stream_id, self.token) {
-            self.locally_closed = true;
-            return Poll::Ready(Ok(()));
-        }
-        if ready!(self.sender.poll_reserve(cx)).is_ok() {
+        let removed = self.shared.remove_stream(self.stream_id, self.token);
+        if reserved && removed {
             let close = Frame::new(self.stream_id, Packet::Close { reason });
             let _ = self.sender.send_item(Outgoing::Message(frame_message(&close)));
+        } else {
+            // don't sit on a queue slot that will never be used
+            self.sender.abort_send();
         }
         self.locally_closed = true;
         self.flow.close();
@@ -221,21 +232,19 @@ impl AsyncRead for WispStream {
                 return Poll::Ready(Ok(()));
             }
 
-            match this.read_state {
-                ReadState::Open => {}
-                // the upstream socket reached EOF
-                ReadState::Closed(CloseReason::Voluntary) => return Poll::Ready(Ok(())),
-                ReadState::Closed(reason) => return Poll::Ready(Err(close_reason_error(reason))),
-                ReadState::ConnectionLost => {
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionAborted, Error::MuxClosed)))
+            if let Some(payload) = ready!(this.poll_payload(cx)) {
+                // may be empty, which must not be mistaken for EOF
+                this.read_buf = payload;
+                continue;
+            }
+            return Poll::Ready(match this.read_state {
+                // the upstream socket reached EOF, or this side closed the stream
+                ReadState::Closed(CloseReason::Voluntary) | ReadState::LocallyClosed => Ok(()),
+                ReadState::Closed(reason) => Err(close_reason_error(reason)),
+                ReadState::ConnectionLost | ReadState::Open => {
+                    Err(io::Error::new(io::ErrorKind::ConnectionAborted, Error::MuxClosed))
                 }
-            }
-
-            match ready!(this.events.poll_recv(cx)) {
-                Some(StreamEvent::Data(payload)) => this.read_buf = payload,
-                Some(StreamEvent::Closed(reason)) => this.read_state = ReadState::Closed(reason),
-                Some(StreamEvent::ConnectionLost) | None => this.read_state = ReadState::ConnectionLost,
-            }
+            });
         }
     }
 }
@@ -270,14 +279,24 @@ impl Drop for WispStream {
                     reason: CloseReason::Voluntary,
                 },
             );
-            // the ordered data queue keeps the CLOSE behind anything already written; only fall
-            // back to the control queue when that is full, since drop cannot wait
-            let queued = self
-                .sender
-                .get_ref()
-                .is_some_and(|sender| sender.try_send(Outgoing::Message(frame_message(&close))).is_ok());
-            if !queued {
-                let _ = self.ctrl_tx.send(Outgoing::Message(frame_message(&close)));
+            let close = Outgoing::Message(frame_message(&close));
+            // the CLOSE has to stay behind the data already written, so it goes through the same
+            // queue. drop cannot wait for room there, but a task can
+            self.sender.abort_send();
+            let Some(sender) = self.sender.get_ref() else {
+                return;
+            };
+            if let Err(TrySendError::Full(close)) = sender.try_send(close) {
+                match tokio::runtime::Handle::try_current() {
+                    Ok(runtime) => {
+                        let sender = sender.clone();
+                        runtime.spawn(async move { sender.send(close).await });
+                    }
+                    // dropped outside the runtime: better early than never
+                    Err(_) => {
+                        let _ = self.ctrl_tx.send(close);
+                    }
+                }
             }
         }
     }

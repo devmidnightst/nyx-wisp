@@ -13,7 +13,7 @@ impl Frame {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(5);
+        let mut out = Vec::with_capacity(5 + self.packet.payload_len());
         out.push(self.packet.packet_type().as_u8());
         out.extend_from_slice(&self.stream_id.to_le_bytes());
         self.packet.encode_payload(&mut out);
@@ -94,6 +94,7 @@ mod tests {
         ];
         for frame in frames {
             let encoded = frame.encode();
+            assert_eq!(encoded.len(), 5 + frame.packet.payload_len());
             let decoded = Frame::decode(&encoded).unwrap();
             assert_eq!(decoded, frame);
         }

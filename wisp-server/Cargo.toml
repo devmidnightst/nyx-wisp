@@ -12,9 +12,10 @@ path = "src/main.rs"
 wisp-tokio = { path = "../wisp-tokio" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+socket2 = { version = "0.6", features = ["all"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 clap = { version = "4", features = ["derive"] }
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 hex = "0.4"
 
 [dev-dependencies]

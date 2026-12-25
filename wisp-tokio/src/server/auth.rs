@@ -3,13 +3,23 @@ use sha2::{Digest, Sha256};
 use wisp_core::extension::{KeyAuthClient, PasswordAuthClient, SIGNATURE_ALGORITHM_ED25519};
 
 /// Username/password auth (extension 0x02).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PasswordAuth {
     pub username: String,
     pub password: String,
     /// Whether clients must authenticate. When false, clients may skip auth, but credentials they
     /// do send are still checked.
     pub required: bool,
+}
+
+// leaves the password out so it can't end up in logs
+impl std::fmt::Debug for PasswordAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasswordAuth")
+            .field("username", &self.username)
+            .field("required", &self.required)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PasswordAuth {

@@ -17,7 +17,7 @@ pub struct Args {
     #[arg(long)]
     pub username: Option<String>,
 
-    #[arg(long)]
+    #[arg(long, requires = "username")]
     pub password: Option<String>,
 
     /// Ed25519 private key seed, hex encoded.

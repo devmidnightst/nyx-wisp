@@ -1,8 +1,10 @@
+use std::time::Duration;
+
 use bytes::Bytes;
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
@@ -58,7 +60,9 @@ const MAX_BATCH: usize = 64;
 #[derive(Debug)]
 pub(crate) enum Outgoing {
     Message(Message),
-    /// Close the websocket and stop writing.
+    /// A message that holds one of a limited number of slots until it is written.
+    Reply(Message, OwnedSemaphorePermit),
+    /// Write what is already queued, then close the websocket and stop writing.
     Shutdown,
 }
 
@@ -69,6 +73,9 @@ pub(crate) fn data_message(stream_id: u32, payload: &[u8]) -> Message {
     bytes.extend_from_slice(payload);
     Message::Binary(bytes.into())
 }
+
+/// How long closing the websocket may take before the peer is considered gone.
+pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Drains both queues into the websocket until the connection ends. Control messages go first.
 /// Everything already queued is fed before a single flush.
@@ -90,10 +97,7 @@ pub(crate) async fn write_loop<S>(
             item = out_rx.recv() => match item {
                 Some(item) => item,
                 // every sender is gone, nothing can use this connection any more
-                None => {
-                    let _ = sink.close().await;
-                    return;
-                }
+                None => Outgoing::Shutdown,
             },
         };
 
@@ -106,8 +110,24 @@ pub(crate) async fn write_loop<S>(
                         return;
                     }
                 }
+                Outgoing::Reply(message, slot) => {
+                    if sink.feed(message).await.is_err() {
+                        return;
+                    }
+                    drop(slot);
+                }
                 Outgoing::Shutdown => {
-                    let _ = sink.close().await;
+                    // the shutdown jumped ahead of data that was written before it. closing the
+                    // queue first means no more can be added while the rest is written
+                    out_rx.close();
+                    let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+                        // the data queue only ever holds messages
+                        while let Ok(Outgoing::Message(message)) = out_rx.try_recv() {
+                            sink.feed(message).await?;
+                        }
+                        sink.close().await
+                    })
+                    .await;
                     return;
                 }
             }

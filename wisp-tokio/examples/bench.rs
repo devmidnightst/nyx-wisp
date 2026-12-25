@@ -11,6 +11,14 @@ use tokio::net::TcpListener;
 use wisp_tokio::client::{self, ClientConfig, ClientMux};
 use wisp_tokio::server::{self, ServerConfig};
 
+/// the default config, but allowed to reach the test servers on loopback
+fn local_config() -> ServerConfig {
+    ServerConfig {
+        allow_private_destinations: true,
+        ..ServerConfig::default()
+    }
+}
+
 async fn start_server(config: ServerConfig) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -90,7 +98,7 @@ fn percentile(sorted: &[Duration], p: f64) -> Duration {
 #[tokio::main]
 async fn main() {
     let scale: usize = std::env::var("BENCH_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-    let addr = start_server(ServerConfig::default()).await;
+    let addr = start_server(local_config()).await;
     let port = echo_server().await;
 
     // warm up
