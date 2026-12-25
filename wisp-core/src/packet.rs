@@ -73,6 +73,19 @@ impl Packet {
         }
     }
 
+    /// Exactly how many bytes `encode_payload` appends.
+    pub(crate) fn payload_len(&self) -> usize {
+        match self {
+            Packet::Connect {
+                destination_hostname, ..
+            } => 3 + destination_hostname.len(),
+            Packet::Data { payload } => payload.len(),
+            Packet::Continue { .. } => 4,
+            Packet::Close { .. } => 1,
+            Packet::Info { extensions, .. } => 2 + extensions.iter().map(ExtensionMeta::encoded_len).sum::<usize>(),
+        }
+    }
+
     pub(crate) fn encode_payload(&self, out: &mut Vec<u8>) {
         match self {
             Packet::Connect {

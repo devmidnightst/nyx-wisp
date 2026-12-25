@@ -5,7 +5,7 @@ use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -13,6 +13,14 @@ use tokio::time::timeout;
 use wisp_tokio::server::{self, PasswordAuth, ServerConfig};
 
 const WAIT: Duration = Duration::from_secs(10);
+
+/// the default config, but allowed to reach the test servers on loopback
+fn local_config() -> ServerConfig {
+    ServerConfig {
+        allow_private_destinations: true,
+        ..ServerConfig::default()
+    }
+}
 
 async fn start_server(config: ServerConfig) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -29,6 +37,7 @@ async fn start_server(config: ServerConfig) -> SocketAddr {
     addr
 }
 
+#[allow(deprecated)]
 async fn start_tls_server(config: ServerConfig, cert: &rcgen::CertifiedKey) -> SocketAddr {
     use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     let tls_config = tokio_rustls::rustls::ServerConfig::builder()
@@ -98,7 +107,7 @@ async fn run_client(args: &[&str], input: &[u8]) -> Output {
 
 #[tokio::test]
 async fn tcp_stream_echoes_stdin_to_stdout() {
-    let addr = start_server(ServerConfig::default()).await;
+    let addr = start_server(local_config()).await;
     let echo = tcp_echo_server().await;
     let output = run_client(
         &[&format!("ws://{addr}/"), "--tcp", &format!("127.0.0.1:{echo}")],
@@ -113,7 +122,7 @@ async fn tcp_stream_echoes_stdin_to_stdout() {
 async fn motd_is_printed_to_stderr() {
     let addr = start_server(ServerConfig {
         motd: Some("be nice".into()),
-        ..ServerConfig::default()
+        ..local_config()
     })
     .await;
     let echo = tcp_echo_server().await;
@@ -123,7 +132,7 @@ async fn motd_is_printed_to_stderr() {
 
 #[tokio::test]
 async fn refused_connect_is_reported() {
-    let addr = start_server(ServerConfig::default()).await;
+    let addr = start_server(local_config()).await;
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let output = run_client(&[&format!("ws://{addr}/"), "--tcp", &format!("127.0.0.1:{closed}")], b"").await;
     assert!(!output.status.success());
@@ -139,7 +148,7 @@ async fn password_auth_flags() {
             password: "pw".into(),
             required: true,
         }),
-        ..ServerConfig::default()
+        ..local_config()
     })
     .await;
     let echo = tcp_echo_server().await;
@@ -162,7 +171,7 @@ async fn password_auth_flags() {
 #[tokio::test]
 async fn wss_works_with_a_custom_ca() {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-    let addr = start_tls_server(ServerConfig::default(), &cert).await;
+    let addr = start_tls_server(local_config(), &cert).await;
     let echo = tcp_echo_server().await;
 
     let dir = std::env::temp_dir().join(format!("nyx-client-ca-{}-{}", std::process::id(), addr.port()));
@@ -189,4 +198,62 @@ async fn target_must_be_given_exactly_once() {
     assert!(!output.status.success());
     let output = run_client(&["ws://127.0.0.1:1/", "--tcp", "a:1", "--udp", "b:2"], b"").await;
     assert!(!output.status.success());
+}
+
+fn spawn_client(args: &[&str]) -> tokio::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_nyx-client"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn input_is_delivered_even_when_stdin_ends_right_away() {
+    let addr = start_server(local_config()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap().to_string();
+    let received = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut received = Vec::new();
+        socket.read_to_end(&mut received).await.unwrap();
+        received
+    });
+    let mut child = spawn_client(&[&format!("ws://{addr}/"), "--tcp", &target]);
+    let input = vec![0x5a; 3 * 1024 * 1024];
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&input).await.unwrap();
+    drop(stdin);
+    assert!(timeout(WAIT, child.wait()).await.unwrap().unwrap().success());
+    assert!(timeout(WAIT, received).await.unwrap().unwrap() == input);
+}
+
+#[tokio::test]
+async fn exits_when_the_server_closes_the_stream_while_stdin_is_open() {
+    let addr = start_server(local_config()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.write_all(b"bye").await.unwrap();
+    });
+    let mut child = spawn_client(&[&format!("ws://{addr}/"), "--tcp", &target]);
+    let _stdin = child.stdin.take().unwrap();
+    let output = timeout(WAIT, child.wait_with_output())
+        .await
+        .expect("nyx-client hung on stdin")
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"bye");
+}
+
+#[tokio::test]
+async fn private_targets_are_reported_as_blocked() {
+    let addr = start_server(ServerConfig::default()).await;
+    let output = run_client(&[&format!("ws://{addr}/"), "--tcp", "127.0.0.1:80"], b"").await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Blocked"));
 }

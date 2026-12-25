@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use ed25519_dalek::VerifyingKey;
+use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpListener;
 
 use wisp_tokio::server::{self, KeyAuth, PasswordAuth, ServerConfig};
@@ -25,15 +26,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scheme = if tls.is_some() { "wss" } else { "ws" };
     println!("nyx-server listening on {scheme}://{}/", listener.local_addr()?);
 
+    // without these a client that vanished without a FIN would keep its streams open forever
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+
     loop {
-        let (socket, _) = listener.accept().await?;
+        let (socket, _) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(err) => {
+                // a client that hung up early, or no file descriptors left. neither is a reason
+                // to take everyone else's connections down, but the latter needs time to pass
+                eprintln!("nyx-server: accept failed: {err}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let config = config.clone();
         let tls = tls.clone();
+        let keepalive = keepalive.clone();
         tokio::spawn(async move {
             let _ = socket.set_nodelay(true);
+            let _ = SockRef::from(&socket).set_tcp_keepalive(&keepalive);
             match tls {
                 Some(tls) => {
-                    if let Ok(socket) = tls.accept(socket).await {
+                    if let Ok(Ok(socket)) = tokio::time::timeout(config.handshake_timeout, tls.accept(socket)).await {
                         let _ = server::accept(socket, config).await;
                     }
                 }
@@ -47,6 +64,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn server_config(args: &Args) -> Result<ServerConfig, Box<dyn std::error::Error>> {
     let password_auth = match (&args.username, &args.password) {
+        // the length goes on the wire as a single byte, so no client could ever send this
+        (Some(username), _) if username.len() > u8::MAX as usize => {
+            return Err("--username must be at most 255 bytes".into())
+        }
         (Some(username), Some(password)) => Some(PasswordAuth {
             username: username.clone(),
             password: password.clone(),
@@ -82,5 +103,8 @@ fn server_config(args: &Args) -> Result<ServerConfig, Box<dyn std::error::Error>
         stream_confirmation: !args.no_stream_confirmation,
         connect_timeout: Duration::from_secs(args.connect_timeout),
         handshake_timeout: Duration::from_secs(args.handshake_timeout),
+        allow_private_destinations: args.allow_private,
+        max_streams: args.max_streams as usize,
+        max_buffered_bytes: (args.max_buffered as usize).saturating_mul(1 << 20),
     })
 }

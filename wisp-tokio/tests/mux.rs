@@ -9,14 +9,24 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
 
 use wisp_core::{CloseReason, Frame, Packet, WispVersion};
-use wisp_tokio::client::{self, ClientConfig, ClientMux, KeyCredentials, PasswordCredentials};
+use wisp_tokio::client::{self, ClientConfig, ClientMux, KeyCredentials, PasswordCredentials, WispStream};
 use wisp_tokio::server::{self, KeyAuth, PasswordAuth, ServerConfig};
 use wisp_tokio::Error;
 
 const WAIT: Duration = Duration::from_secs(10);
+
+/// the default config, but allowed to reach the test servers on loopback
+fn local_config() -> ServerConfig {
+    ServerConfig {
+        allow_private_destinations: true,
+        ..ServerConfig::default()
+    }
+}
 
 async fn start_server(config: ServerConfig) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -44,7 +54,7 @@ async fn connect(addr: SocketAddr, config: ClientConfig) -> Result<ClientMux, Er
 }
 
 async fn default_pair() -> ClientMux {
-    let addr = start_server(ServerConfig::default()).await;
+    let addr = start_server(local_config()).await;
     connect(addr, ClientConfig::default()).await.unwrap()
 }
 
@@ -112,7 +122,7 @@ async fn handshake_reports_server_info() {
     let addr = start_server(ServerConfig {
         buffer_size: 42,
         motd: Some("welcome".into()),
-        ..ServerConfig::default()
+        ..local_config()
     })
     .await;
     let mux = connect(addr, ClientConfig::default()).await.unwrap();
@@ -126,7 +136,7 @@ async fn handshake_reports_server_info() {
 
 #[tokio::test]
 async fn features_are_only_negotiated_when_both_sides_support_them() {
-    let addr = start_server(ServerConfig::default()).await;
+    let addr = start_server(local_config()).await;
     let mux = connect(
         addr,
         ClientConfig {
@@ -143,7 +153,7 @@ async fn features_are_only_negotiated_when_both_sides_support_them() {
     let addr = start_server(ServerConfig {
         udp: false,
         stream_confirmation: false,
-        ..ServerConfig::default()
+        ..local_config()
     })
     .await;
     let mux = connect(addr, ClientConfig::default()).await.unwrap();
@@ -163,7 +173,7 @@ async fn tcp_stream_round_trip() {
 async fn large_transfer_respects_a_tiny_window() {
     let addr = start_server(ServerConfig {
         buffer_size: 2,
-        ..ServerConfig::default()
+        ..local_config()
     })
     .await;
     let port = tcp_echo_server().await;
@@ -215,7 +225,7 @@ async fn confirmation_surfaces_connect_failures_from_open() {
 
 #[tokio::test]
 async fn without_confirmation_connect_failures_show_up_on_read() {
-    let addr = start_server(ServerConfig::default()).await;
+    let addr = start_server(local_config()).await;
     let mux = connect(
         addr,
         ClientConfig {
@@ -303,7 +313,7 @@ async fn udp_packets_keep_their_boundaries() {
 async fn udp_is_refused_when_the_server_disables_it() {
     let addr = start_server(ServerConfig {
         udp: false,
-        ..ServerConfig::default()
+        ..local_config()
     })
     .await;
     let mux = connect(addr, ClientConfig::default()).await.unwrap();
@@ -318,7 +328,7 @@ async fn password_auth() {
             password: "hunter2".into(),
             required: true,
         }),
-        ..ServerConfig::default()
+        ..local_config()
     })
     .await;
     let creds = |password: &str| ClientConfig {
@@ -348,7 +358,7 @@ async fn key_auth() {
             allowed_keys: vec![allowed.verifying_key()],
             required: true,
         }),
-        ..ServerConfig::default()
+        ..local_config()
     })
     .await;
     let creds = |signing_key: SigningKey| ClientConfig {
@@ -368,7 +378,7 @@ async fn key_auth() {
 
 #[tokio::test]
 async fn username_longer_than_255_bytes_is_rejected_locally() {
-    let addr = start_server(ServerConfig::default()).await;
+    let addr = start_server(local_config()).await;
     let config = ClientConfig {
         password: Some(PasswordCredentials {
             username: "x".repeat(256),
@@ -397,7 +407,7 @@ async fn closing_the_mux_ends_its_streams() {
 async fn silent_clients_are_dropped_after_the_handshake_timeout() {
     let addr = start_server(ServerConfig {
         handshake_timeout: Duration::from_millis(200),
-        ..ServerConfig::default()
+        ..local_config()
     })
     .await;
     let request = client::request(&format!("ws://{addr}/")).unwrap();
@@ -426,7 +436,7 @@ async fn silent_clients_are_dropped_after_the_handshake_timeout() {
 async fn v1_clients_are_served_without_an_info_exchange() {
     let addr = start_server(ServerConfig {
         buffer_size: 3,
-        ..ServerConfig::default()
+        ..local_config()
     })
     .await;
     let port = tcp_echo_server().await;
@@ -489,4 +499,167 @@ async fn many_big_streams_at_once_do_not_deadlock() {
     for task in tasks {
         task.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn silent_servers_time_out() {
+    let (client_io, _server_io) = tokio::io::duplex(1024);
+    let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+    let config = ClientConfig {
+        handshake_timeout: Duration::from_millis(100),
+        ..ClientConfig::default()
+    };
+    let result = timeout(WAIT, ClientMux::new(ws, config)).await.unwrap();
+    assert!(matches!(result, Err(Error::HandshakeTimeout)));
+}
+
+/// a client connected to a server that finished the handshake and then reads nothing, over a
+/// pipe small enough to fill up right away
+async fn stalled_pair() -> (ClientMux, WebSocketStream<tokio::io::DuplexStream>) {
+    let (client_io, server_io) = tokio::io::duplex(1024);
+    let client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+    let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+    let info = Packet::Info {
+        version: WispVersion::V2,
+        extensions: vec![wisp_core::ExtensionMeta::new(1, vec![])],
+    };
+    for packet in [info, Packet::Continue { buffer_remaining: 8 }] {
+        server.send(Message::Binary(Frame::new(0, packet).encode().into())).await.unwrap();
+    }
+    let mux = ClientMux::new(client, ClientConfig::default()).await.unwrap();
+    server.next().await.unwrap().unwrap(); // the client's INFO
+    (mux, server)
+}
+
+/// writes until everything between the client and the stalled server is full
+async fn fill_up(stream: &mut WispStream) {
+    while timeout(Duration::from_millis(100), stream.send_packet(&[0; 1024])).await.is_ok() {}
+}
+
+#[tokio::test]
+async fn close_is_still_sent_when_it_has_to_wait_for_the_queue() {
+    let (mux, mut server) = stalled_pair().await;
+    let mut stream = mux.open_udp("example.com", 53).await.unwrap();
+    let id = stream.stream_id();
+    let mut other = mux.open_udp("example.com", 53).await.unwrap();
+    fill_up(&mut other).await;
+
+    let closing = tokio::spawn(async move {
+        stream.close(CloseReason::Voluntary).await.unwrap();
+        stream
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let close = Frame::new(id, Packet::Close { reason: CloseReason::Voluntary }).encode();
+    timeout(WAIT, async {
+        while server.next().await.unwrap().unwrap().into_data() != close {}
+    })
+    .await
+    .expect("CLOSE was never sent");
+    closing.await.unwrap();
+}
+
+#[tokio::test]
+async fn abandoned_opens_do_not_leak_a_stream() {
+    let (mux, _server) = stalled_pair().await;
+    let mut stream = mux.open_udp("example.com", 53).await.unwrap();
+    fill_up(&mut stream).await;
+    let open = timeout(Duration::from_millis(50), mux.open_udp("example.com", 53)).await;
+    assert!(open.is_err(), "there should have been no room for the CONNECT");
+    assert_eq!(mux.stream_count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_works_on_a_peer_that_stopped_reading() {
+    let (mux, _server) = stalled_pair().await;
+    let mut stream = mux.open_udp("example.com", 53).await.unwrap();
+    fill_up(&mut stream).await;
+    mux.close();
+    timeout(Duration::from_secs(60), mux.closed()).await.expect("close never finished");
+    assert!(mux.is_closed());
+}
+
+#[tokio::test]
+async fn closing_the_mux_sends_what_was_already_written() {
+    let mux = default_pair().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut received = Vec::new();
+        socket.read_to_end(&mut received).await.unwrap();
+        received
+    });
+    let mut stream = mux.open_tcp("127.0.0.1", port).await.unwrap();
+    let data = pattern(2 * 1024 * 1024);
+    stream.write_all(&data).await.unwrap();
+    mux.close();
+    timeout(WAIT, mux.closed()).await.unwrap();
+    assert!(timeout(WAIT, received).await.unwrap().unwrap() == data);
+}
+
+#[tokio::test]
+async fn reading_after_shutdown_is_eof() {
+    let mux = default_pair().await;
+    let port = tcp_echo_server().await;
+    let mut stream = mux.open_tcp("127.0.0.1", port).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut rest = Vec::new();
+    timeout(WAIT, stream.read_to_end(&mut rest)).await.unwrap().unwrap();
+    assert!(mux.open_tcp("127.0.0.1", port).await.is_ok());
+}
+
+#[tokio::test]
+async fn unread_packets_keep_their_boundaries_after_a_failed_write() {
+    let (mux, mut server) = stalled_pair().await;
+    let mut stream = mux.open_udp("example.com", 53).await.unwrap();
+    let id = stream.stream_id();
+    for packet in [
+        Packet::Data { payload: b"one".to_vec() },
+        Packet::Data { payload: b"two".to_vec() },
+        Packet::Close { reason: CloseReason::Voluntary },
+    ] {
+        server.send(Message::Binary(Frame::new(id, packet).encode().into())).await.unwrap();
+    }
+    while mux.stream_count() > 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(stream.send_packet(b"late").await.is_err());
+    assert_eq!(stream.recv_packet().await.unwrap().unwrap(), b"one");
+    assert_eq!(stream.recv_packet().await.unwrap().unwrap(), b"two");
+    assert!(stream.recv_packet().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn aborting_the_server_task_closes_upstream_sockets() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        server::accept(socket, Arc::new(local_config())).await
+    });
+    let mux = connect(addr, ClientConfig::default()).await.unwrap();
+
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    let _stream = mux.open_tcp("127.0.0.1", port).await.unwrap();
+    let (mut socket, _) = upstream.accept().await.unwrap();
+
+    serving.abort();
+    let read = timeout(WAIT, socket.read(&mut [0u8; 8])).await.expect("upstream socket leaked");
+    assert!(matches!(read, Ok(0) | Err(_)));
+}
+
+#[test]
+fn debug_output_hides_passwords() {
+    let client = PasswordCredentials {
+        username: "user".into(),
+        password: "hunter2".into(),
+    };
+    let server = PasswordAuth {
+        username: "user".into(),
+        password: "hunter2".into(),
+        required: true,
+    };
+    assert!(!format!("{client:?} {server:?}").contains("hunter2"));
 }

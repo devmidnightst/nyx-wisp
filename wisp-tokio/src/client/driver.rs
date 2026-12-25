@@ -12,7 +12,7 @@ use tokio_tungstenite::WebSocketStream;
 use wisp_core::{CloseReason, Frame, Packet};
 
 use super::Shared;
-use crate::ws::{split_data, write_loop, Outgoing};
+use crate::ws::{split_data, write_loop, Outgoing, CLOSE_TIMEOUT};
 
 /// What a stream's reader sees.
 #[derive(Debug)]
@@ -114,6 +114,8 @@ pub(crate) async fn run<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // also runs when the driver is dropped along with its runtime
+    let _finished = shared.finished.clone().drop_guard();
     let (mut sink, mut incoming) = ws.split();
 
     let reader = async {
@@ -139,10 +141,18 @@ pub(crate) async fn run<S>(
     tokio::select! {
         _ = reader => {}
         _ = write_loop(&mut sink, &mut ctrl_rx, &mut out_rx) => {}
+        // the writer never gets to the shutdown while it is stuck on a peer that stopped reading
+        _ = async {
+            shared.closing.cancelled().await;
+            tokio::time::sleep(CLOSE_TIMEOUT * 2).await;
+        } => {}
     }
 
-    shared.closed.store(true, Ordering::SeqCst);
-    let slots: Vec<StreamSlot> = shared.streams.lock().unwrap().drain().map(|(_, slot)| slot).collect();
+    let slots: Vec<StreamSlot> = {
+        let mut streams = shared.streams.lock().unwrap();
+        shared.closed.store(true, Ordering::SeqCst);
+        streams.drain().map(|(_, slot)| slot).collect()
+    };
     for mut slot in slots {
         slot.flow.close();
         let _ = slot.events.send(StreamEvent::ConnectionLost);

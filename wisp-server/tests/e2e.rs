@@ -42,7 +42,12 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// starts a server that may reach the test servers on loopback
 async fn start_server(args: &[&str]) -> Server {
+    start_strict_server(&[&["--allow-private"], args].concat()).await
+}
+
+async fn start_strict_server(args: &[&str]) -> Server {
     let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_nyx-server"))
         .arg("--bind")
@@ -750,6 +755,7 @@ impl TlsFiles {
         self.dir.join("key.pem").display().to_string()
     }
 
+    #[allow(deprecated)]
     fn connector(&self) -> tokio_tungstenite::Connector {
         use tokio_rustls::rustls::pki_types::pem::PemObject;
         use tokio_rustls::rustls::pki_types::CertificateDer;
@@ -827,4 +833,129 @@ async fn bad_tls_files_are_rejected_at_startup() {
         .status()
         .unwrap();
     assert!(!status.success());
+}
+
+// limits and hardening
+
+/// a plain TCP connection that never sends anything has to be dropped by the server
+async fn assert_silent_socket_is_dropped(server: &Server) {
+    let mut socket = TcpStream::connect(server.addr).await.unwrap();
+    let mut buf = [0u8; 16];
+    let read = timeout(Duration::from_secs(4), socket.read(&mut buf))
+        .await
+        .expect("the server kept a silent socket open");
+    assert!(matches!(read, Ok(0) | Err(_)));
+}
+
+#[tokio::test]
+async fn silent_sockets_are_dropped_before_the_upgrade() {
+    let server = start_server(&["--handshake-timeout", "1"]).await;
+    assert_silent_socket_is_dropped(&server).await;
+}
+
+#[tokio::test]
+async fn silent_sockets_are_dropped_before_the_tls_handshake() {
+    let files = TlsFiles::generate();
+    let args = ["--handshake-timeout", "1", "--tls-cert", &files.cert(), "--tls-key", &files.key()];
+    let server = start_server(&args).await;
+    assert_silent_socket_is_dropped(&server).await;
+}
+
+#[tokio::test]
+async fn private_destinations_are_blocked_by_default() {
+    let server = start_strict_server(&[]).await;
+    let port = tcp_echo_server().await;
+    let (mut ws, _) = established(&server).await;
+    let targets = ["127.0.0.1", "localhost", "0.0.0.0", "::1", "::ffff:127.0.0.1", "169.254.169.254"];
+    for (id, target) in (1..).zip(targets) {
+        for stream_type in [StreamType::Tcp, StreamType::Udp] {
+            send(&mut ws, id, connect(stream_type, target, port)).await;
+            assert_eq!(
+                recv_for(&mut ws, id).await,
+                Packet::Close { reason: CloseReason::Blocked },
+                "{target} {stream_type:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_connects_get_an_answer() {
+    let server = start_server(&[]).await;
+    let (mut ws, _) = established(&server).await;
+    // an unknown stream type, a hostname that is not utf-8, and one that is far too long
+    let mut too_long = vec![1, 3, 0, 0, 0, 1, 80, 0];
+    too_long.extend([b'a'; 300]);
+    for (id, bytes) in [
+        (1, vec![1, 1, 0, 0, 0, 9, 80, 0, b'x']),
+        (2, vec![1, 2, 0, 0, 0, 1, 80, 0, 0xff]),
+        (3, too_long),
+    ] {
+        ws.send(Message::Binary(bytes.into())).await.unwrap();
+        assert_eq!(recv_for(&mut ws, id).await, Packet::Close { reason: CloseReason::InvalidInfo });
+    }
+}
+
+#[tokio::test]
+async fn streams_over_the_limit_are_throttled_until_one_closes() {
+    let server = start_server(&["--max-streams", "2"]).await;
+    let echo = tcp_echo_server().await;
+    let (mut ws, _) = established(&server).await;
+    for id in [1, 2] {
+        send(&mut ws, id, connect(StreamType::Tcp, "127.0.0.1", echo)).await;
+        send(&mut ws, id, Packet::Data { payload: b"x".to_vec() }).await;
+        assert_eq!(recv_for(&mut ws, id).await, Packet::Data { payload: b"x".to_vec() });
+    }
+    send(&mut ws, 3, connect(StreamType::Tcp, "127.0.0.1", echo)).await;
+    assert_eq!(recv_for(&mut ws, 3).await, Packet::Close { reason: CloseReason::Throttled });
+
+    send(&mut ws, 1, Packet::Close { reason: CloseReason::Voluntary }).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    send(&mut ws, 4, connect(StreamType::Tcp, "127.0.0.1", echo)).await;
+    send(&mut ws, 4, Packet::Data { payload: b"y".to_vec() }).await;
+    assert_eq!(recv_for(&mut ws, 4).await, Packet::Data { payload: b"y".to_vec() });
+}
+
+#[tokio::test]
+async fn too_much_buffered_data_gets_throttled_within_the_window() {
+    let server = start_server(&["--max-buffered", "1"]).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (mut ws, _) = established(&server).await;
+    send(&mut ws, 1, connect(StreamType::Tcp, "127.0.0.1", port)).await;
+    // accepted but never read. 64 packets are well within the window, but far more than 1 MiB
+    let (_upstream, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    for _ in 0..64 {
+        send(&mut ws, 1, Packet::Data { payload: vec![0; 1 << 20] }).await;
+    }
+    assert_eq!(recv_for(&mut ws, 1).await, Packet::Close { reason: CloseReason::Throttled });
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn running_out_of_file_descriptors_does_not_stop_the_server() {
+    let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let child = Command::new("sh")
+        .args(["-c", "ulimit -n 24; exec \"$0\" --bind \"$1\""])
+        .args([env!("CARGO_BIN_EXE_nyx-server"), &addr.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut server = Server { child, addr };
+    for _ in 0..100 {
+        if TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let mut sockets = Vec::new();
+    for _ in 0..40 {
+        sockets.push(TcpStream::connect(addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(server.child.try_wait().unwrap().is_none(), "the server exited");
+    drop(sockets);
+    established(&server).await;
 }

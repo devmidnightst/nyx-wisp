@@ -44,7 +44,20 @@ pub struct Args {
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
     pub connect_timeout: u64,
 
-    /// Seconds a client may take to finish the handshake.
+    /// Let streams reach loopback, private, link-local and other non-public addresses. Anyone who
+    /// can use the server can then reach services on its machine and network.
+    #[arg(long)]
+    pub allow_private: bool,
+
+    /// Streams one connection may have open at a time.
+    #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_streams: u32,
+
+    /// MiB one connection may have queued for upstream sockets that are slow to take them.
+    #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_buffered: u32,
+
+    /// Seconds a client may take for each of the TLS, websocket and wisp handshakes.
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
     pub handshake_timeout: u64,
 
