@@ -67,7 +67,7 @@ where
                     username: creds.username.clone(),
                     password: creds.password.clone(),
                 }
-                .encode(),
+                .encode()?,
             ));
         }
     }
@@ -90,7 +90,7 @@ where
                         public_key_hash,
                         signature: signature.to_bytes().to_vec(),
                     }
-                    .encode(),
+                    .encode()?,
                 ));
             }
             _ => {}

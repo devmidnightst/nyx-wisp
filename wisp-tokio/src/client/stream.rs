@@ -7,6 +7,7 @@ use std::task::{ready, Context, Poll};
 use bytes::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::sync::PollSender;
 
 use wisp_core::{CloseReason, Frame, Packet, StreamType};
@@ -278,14 +279,24 @@ impl Drop for WispStream {
                     reason: CloseReason::Voluntary,
                 },
             );
-            // the ordered data queue keeps the CLOSE behind anything already written; only fall
-            // back to the control queue when that is full, since drop cannot wait
-            let queued = self
-                .sender
-                .get_ref()
-                .is_some_and(|sender| sender.try_send(Outgoing::Message(frame_message(&close))).is_ok());
-            if !queued {
-                let _ = self.ctrl_tx.send(Outgoing::Message(frame_message(&close)));
+            let close = Outgoing::Message(frame_message(&close));
+            // the CLOSE has to stay behind the data already written, so it goes through the same
+            // queue. drop cannot wait for room there, but a task can
+            self.sender.abort_send();
+            let Some(sender) = self.sender.get_ref() else {
+                return;
+            };
+            if let Err(TrySendError::Full(close)) = sender.try_send(close) {
+                match tokio::runtime::Handle::try_current() {
+                    Ok(runtime) => {
+                        let sender = sender.clone();
+                        runtime.spawn(async move { sender.send(close).await });
+                    }
+                    // dropped outside the runtime: better early than never
+                    Err(_) => {
+                        let _ = self.ctrl_tx.send(close);
+                    }
+                }
             }
         }
     }

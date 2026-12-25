@@ -96,12 +96,14 @@ pub struct PasswordAuthClient {
 }
 
 impl PasswordAuthClient {
-    pub fn encode(&self) -> Vec<u8> {
+    /// Fails if the username is longer than 255 bytes, since its length is sent as one byte.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let username_len = u8::try_from(self.username.len()).map_err(|_| WispError::UsernameTooLong)?;
         let mut out = Vec::with_capacity(1 + self.username.len() + self.password.len());
-        out.push(self.username.len() as u8);
+        out.push(username_len);
         out.extend_from_slice(self.username.as_bytes());
         out.extend_from_slice(self.password.as_bytes());
-        out
+        Ok(out)
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
@@ -161,14 +163,16 @@ pub struct KeyAuthClient {
 }
 
 impl KeyAuthClient {
-    pub fn encode(&self) -> Vec<u8> {
+    /// Fails if the username is longer than 255 bytes, since its length is sent as one byte.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let username_len = u8::try_from(self.username.len()).map_err(|_| WispError::UsernameTooLong)?;
         let mut out = Vec::with_capacity(1 + self.username.len() + 1 + 32 + self.signature.len());
-        out.push(self.username.len() as u8);
+        out.push(username_len);
         out.extend_from_slice(self.username.as_bytes());
         out.push(self.selected_algorithm);
         out.extend_from_slice(&self.public_key_hash);
         out.extend_from_slice(&self.signature);
-        out
+        Ok(out)
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
@@ -262,9 +266,19 @@ mod tests {
             username: "steve".to_string(),
             password: "hunter2".to_string(),
         };
-        let encoded = msg.encode();
+        let encoded = msg.encode().unwrap();
         assert_eq!(encoded[0] as usize, "steve".len());
         assert_eq!(PasswordAuthClient::decode(&encoded).unwrap(), msg);
+    }
+
+    #[test]
+    fn usernames_that_do_not_fit_the_length_byte_are_refused() {
+        let msg = |len| PasswordAuthClient {
+            username: "x".repeat(len),
+            password: "p".to_string(),
+        };
+        assert_eq!(PasswordAuthClient::decode(&msg(255).encode().unwrap()).unwrap(), msg(255));
+        assert!(matches!(msg(256).encode(), Err(WispError::UsernameTooLong)));
     }
 
     #[test]
@@ -285,7 +299,7 @@ mod tests {
             public_key_hash: [7u8; 32],
             signature: vec![0xcd; 64],
         };
-        assert_eq!(KeyAuthClient::decode(&msg.encode()).unwrap(), msg);
+        assert_eq!(KeyAuthClient::decode(&msg.encode().unwrap()).unwrap(), msg);
     }
 
     #[test]

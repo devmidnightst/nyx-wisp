@@ -532,8 +532,31 @@ async fn stalled_pair() -> (ClientMux, WebSocketStream<tokio::io::DuplexStream>)
 }
 
 /// writes until everything between the client and the stalled server is full
-async fn fill_up(stream: &mut WispStream) {
-    while timeout(Duration::from_millis(100), stream.send_packet(&[0; 1024])).await.is_ok() {}
+async fn fill_up(stream: &mut WispStream) -> usize {
+    let mut sent = 0;
+    while timeout(Duration::from_millis(100), stream.send_packet(&[0; 1024])).await.is_ok() {
+        sent += 1;
+    }
+    sent
+}
+
+#[tokio::test]
+async fn dropping_a_stream_does_not_close_it_ahead_of_its_data() {
+    let (mux, mut server) = stalled_pair().await;
+    let mut stream = mux.open_udp("example.com", 53).await.unwrap();
+    let sent = fill_up(&mut stream).await;
+    drop(stream);
+
+    let mut received = 0;
+    loop {
+        let message = timeout(WAIT, server.next()).await.unwrap().unwrap().unwrap();
+        match Frame::decode(&message.into_data()).unwrap().packet {
+            Packet::Data { .. } => received += 1,
+            Packet::Close { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(received, sent);
 }
 
 #[tokio::test]

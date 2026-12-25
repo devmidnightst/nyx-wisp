@@ -23,6 +23,9 @@ pub enum WispError {
     #[error("extension payload length mismatch: header declared {declared} bytes, buffer has {available}")]
     ExtensionLengthMismatch { declared: u32, available: usize },
 
+    #[error("username must be at most 255 bytes")]
+    UsernameTooLong,
+
     #[error("stream id 0 is reserved for the handshake and cannot be used for a stream")]
     ReservedStreamId,
 

@@ -456,7 +456,7 @@ fn password_ext(username: &str, password: &str) -> ExtensionMeta {
             username: username.to_string(),
             password: password.to_string(),
         }
-        .encode(),
+        .encode().unwrap(),
     )
 }
 
@@ -471,7 +471,7 @@ fn key_ext(signing_key: &SigningKey, challenge: &[u8]) -> ExtensionMeta {
             public_key_hash,
             signature: signing_key.sign(challenge).to_bytes().to_vec(),
         }
-        .encode(),
+        .encode().unwrap(),
     )
 }
 
